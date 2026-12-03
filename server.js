@@ -5,7 +5,6 @@
 // App endpoints (header x-app-token required):
 //   GET  /account?deviceId=...      balance, prices, today's remaining reports
 //   POST /pay/create                { deviceId, kind: "single" | "shop" | "pro", returnUrl } -> { url }
-//   (The web version at ornategems.com/gemshield/app/ may call these three without the token, from WEB_ORIGINS.)
 //   POST /analyze                   { deviceId, macro, line, line2?, line3?, lang: "en" | "hi" }  (uses 1 report)
 //                                   line2 = turned 90°, line3 = other facet (optional) (app v1.1+); older apps send only line
 // Browser endpoints (payment page):
@@ -15,7 +14,7 @@
 //   GET  /admin/device?code=XXXXXXXX
 //   POST /admin/transfer            { fromCode, toCode }
 //   POST /admin/adjust              { code, reports }   (+ or -)
-//   GET  /admin/costs               real AI cost per report so far
+//   GET  /admin/costs               real AI cost per report so far, and free sample reports per day
 // Health: GET /health
 import http from 'node:http';
 import { config } from './config.js';
@@ -63,6 +62,8 @@ async function readJson(req) {
 const validDevice = (id) => typeof id === 'string' && /^[A-Za-z0-9_-]{6,64}$/.test(id);
 const isB64 = (s) => typeof s === 'string' && s.length > 1000 && /^[A-Za-z0-9+/=\r\n]+$/.test(s.slice(0, 2000));
 const accountCode = (id) => String(id).slice(0, 8).toUpperCase();
+const clientIp = (req) => String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket?.remoteAddress || '0';
+const ipOf = (req) => db.ipKey(clientIp(req), config.appToken);
 const baseUrl = (req) => `${req.headers['x-forwarded-proto'] || 'http'}://${req.headers['x-forwarded-host'] || req.headers.host}`;
 
 /* ---------- anti-hammering (memory) + wallet safety net ---------- */
@@ -117,16 +118,27 @@ async function reconcile(deviceId) {
   }
 }
 
-async function accountInfo(deviceId) {
+/** True if this phone can still get its free sample report today (nothing is given here). */
+async function freeAvailable(dev, ipk) {
+  if (!ipk || config.freeReports <= 0 || dev.free_given || dev.credits > 0) return false;
+  const c = await db.freeCountsToday(ipk);
+  return c.total < config.freeDailyCap && c.mine < config.freePerIpDay;
+}
+
+// ipk is passed only for the app's own calls; the admin view shows real reports only.
+async function accountInfo(deviceId, ipk = null) {
   const dev = await db.getDevice(deviceId);
   const used = await db.usedToday(deviceId);
   const todayLeft = Math.max(0, config.dailyLimit - used);
+  const free = await freeAvailable(dev, ipk);
+  const reports = dev.credits + (free ? config.freeReports : 0);
   return {
     code: accountCode(deviceId),
-    reports: dev.credits,
+    reports,
+    freeSample: free,
     todayLeft,
     dailyLimit: config.dailyLimit,
-    canAnalyze: dev.credits > 0 && todayLeft > 0,
+    canAnalyze: reports > 0 && todayLeft > 0,
     imageMaxSide: config.imageMaxSide,
     products: productList(),
   };
@@ -136,25 +148,11 @@ async function accountInfo(deviceId) {
 async function route(req, res) {
   const url = new URL(req.url, 'http://x');
   const path = url.pathname;
-  const origin = String(req.headers.origin || '').replace(/\/+$/, '');
-  const webOk = !!origin && config.webOrigins.includes(origin);
-  const appOk = (config.appToken && req.headers['x-app-token'] === config.appToken) || webOk;
-
-  // Browser version of GemShield (on your own website) may call the app endpoints.
-  if (webOk && (path === '/account' || path === '/pay/create' || path === '/analyze')) {
-    res.setHeader('Access-Control-Allow-Origin', origin);
-    res.setHeader('Vary', 'Origin');
-    res.setHeader('Access-Control-Allow-Headers', 'content-type');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Max-Age', '600');
-    if (req.method === 'OPTIONS') {
-      res.writeHead(204);
-      return res.end();
-    }
-  }
+  const appOk = config.appToken && req.headers['x-app-token'] === config.appToken;
 
   // Let the admin page hosted on your own website (e.g. ornategems.com) call /admin/* here.
   if (path.startsWith('/admin/')) {
+    const origin = String(req.headers.origin || '').replace(/\/+$/, '');
     if (origin && config.adminOrigins.includes(origin)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
@@ -191,7 +189,7 @@ async function route(req, res) {
     const deviceId = url.searchParams.get('deviceId');
     if (!validDevice(deviceId)) return send(res, 400, { error: 'Invalid phone ID.' });
     await reconcile(deviceId);
-    return send(res, 200, await accountInfo(deviceId));
+    return send(res, 200, await accountInfo(deviceId, ipOf(req)));
   }
 
   /* --- start a payment --- */
@@ -199,11 +197,8 @@ async function route(req, res) {
     if (!appOk) return send(res, 401, { error: 'Not authorised.' });
     const { deviceId, kind, returnUrl } = await readJson(req);
     const prod = product(kind);
-    // Only allow returning to the GemShield app (APK), Expo Go during testing, or the web version on your own site.
-    const appReturn = typeof returnUrl === 'string' && /^(gemshield|exp|exps):\/\/[^\s"'<>]*$/.test(returnUrl);
-    const webReturn = typeof returnUrl === 'string' && /^https:\/\/[^\s"'<>]*$/.test(returnUrl) &&
-      config.webOrigins.some((o) => returnUrl.startsWith(o + '/'));
-    const safeReturn = appReturn || webReturn ? returnUrl : null;
+    // Only allow returning to the GemShield app (APK) or Expo Go during testing.
+    const safeReturn = typeof returnUrl === 'string' && /^(gemshield|exp|exps):\/\/[^\s"'<>]*$/.test(returnUrl) ? returnUrl : null;
     if (!validDevice(deviceId) || !prod) return send(res, 400, { error: 'Bad request.' });
     const amountPaise = Math.round(prod.rupees * 100);
     const order = await rzp.createOrder(amountPaise, `gs_${Date.now()}`, { deviceId, kind });
@@ -259,7 +254,15 @@ async function route(req, res) {
     if (!validDevice(data.deviceId)) return send(res, 400, { error: 'Invalid phone ID.' });
     if (!isB64(data.macro) || !isB64(data.line)) return send(res, 400, { error: 'Both photos are required.' });
 
-    const info = await accountInfo(data.deviceId);
+    const ipk = ipOf(req);
+    const info = await accountInfo(data.deviceId, ipk);
+    let freeUsed = false;
+    if (info.freeSample) {
+      // The free sample becomes a real report credit only now, when a scan is actually made.
+      freeUsed = await db.grantFree(data.deviceId, ipk, config.freeReports);
+      if (freeUsed) console.log(`[free] sample report given to ${accountCode(data.deviceId)}`);
+      else info.reports = (await db.getDevice(data.deviceId)).credits;
+    }
     if (info.reports <= 0) return send(res, 402, { error: 'Please buy a report to see the result.', code: 'PAYMENT_REQUIRED' });
     if (info.todayLeft <= 0) {
       return send(res, 429, { error: `Daily limit of ${config.dailyLimit} reports reached. Please continue tomorrow.`, code: 'DAILY_LIMIT' });
@@ -291,7 +294,7 @@ async function route(req, res) {
       `[analyze] ${engine} ok ${Date.now() - started}ms ${accountCode(data.deviceId)} ` +
         `tokens in=${usage.inputTokens} out=${usage.outputTokens} cost=₹${usage.costInr}`
     );
-    return send(res, 200, { ...result, engine, account: await accountInfo(data.deviceId) });
+    return send(res, 200, { ...result, engine, freeSample: freeUsed, account: await accountInfo(data.deviceId, ipk) });
   }
 
   /* --- admin web page (the page itself holds no secrets; every action needs the admin token) --- */
@@ -322,7 +325,7 @@ async function route(req, res) {
       return send(res, 200, { orders: orders.map(mask), reports: reports.map(mask) });
     }
     if (req.method === 'GET' && path === '/admin/costs') {
-      return send(res, 200, { currency: 'INR', byEngine: await db.costSummary() });
+      return send(res, 200, { currency: 'INR', byEngine: await db.costSummary(), freeSamples: await db.freeStats() });
     }
     if (req.method === 'POST' && path === '/admin/transfer') {
       const { fromCode, toCode } = await readJson(req);

@@ -11,9 +11,6 @@ export const config = {
   // Websites allowed to use the admin page from outside this server (comma-separated).
   adminOrigins: (env.ADMIN_ORIGINS || 'https://ornategems.com,https://www.ornategems.com')
     .split(',').map((s) => s.trim().replace(/\/+$/, '')).filter(Boolean),
-  // Websites allowed to use GemShield in the browser (the web version at ornategems.com/gemshield/app/).
-  webOrigins: (env.WEB_ORIGINS || 'https://ornategems.com,https://www.ornategems.com')
-    .split(',').map((s) => s.trim().replace(/\/+$/, '')).filter(Boolean),
 
   // AI
   aiProvider: (env.AI_PROVIDER || 'gemini').toLowerCase(),
@@ -51,6 +48,11 @@ export const config = {
   imageMaxSide: num(env.MAX_IMAGE_SIDE, 1568),       // photo size the app sends (pixels, longest side)              // max reports per phone per day
   perDeviceHourly: num(env.LIMIT_PER_DEVICE_PER_HOUR, 20), // anti-hammering
   globalDaily: num(env.LIMIT_PER_DAY, 1000),               // wallet safety net
+
+  // Free sample: every new phone gets this many free reports (0 = switched off)
+  freeReports: num(env.FREE_REPORTS, 1),
+  freeDailyCap: num(env.FREE_DAILY_CAP, 30),    // free sample reports for ALL phones together per day
+  freePerIpDay: num(env.FREE_PER_IP_DAY, 2),    // free sample reports per internet connection per day
 
   // Where the payment page sends the user back to
   appReturnUrl: env.APP_RETURN_URL || 'gemshield://paid',

@@ -24,6 +24,8 @@ export function getPool() {
 
 const q = (text, params) => getPool().query(text, params);
 
+import { createHash } from 'node:crypto';
+
 export async function initDb() {
   await q(`CREATE TABLE IF NOT EXISTS gs_devices (
     device_id  TEXT PRIMARY KEY,
@@ -45,6 +47,14 @@ export async function initDb() {
   )`);
   // Columns added after first release (safe to run on an existing database).
   await q(`ALTER TABLE gs_orders ADD COLUMN IF NOT EXISTS mode TEXT NOT NULL DEFAULT 'test'`);
+  // Free sample report (v-free1)
+  await q(`ALTER TABLE gs_devices ADD COLUMN IF NOT EXISTS free_given BOOLEAN NOT NULL DEFAULT false`);
+  await q(`CREATE TABLE IF NOT EXISTS gs_free (
+    day   TEXT NOT NULL,
+    ip    TEXT NOT NULL,
+    count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (day, ip)
+  )`);
   await q(`CREATE TABLE IF NOT EXISTS gs_usage (
     device_id TEXT NOT NULL,
     day       TEXT NOT NULL,
@@ -68,13 +78,49 @@ export const today = () => new Date(Date.now() + 5.5 * 3600_000).toISOString().s
 
 export async function getDevice(deviceId) {
   await q(`INSERT INTO gs_devices (device_id) VALUES ($1) ON CONFLICT (device_id) DO NOTHING`, [deviceId]);
-  const { rows } = await q(`SELECT device_id, credits FROM gs_devices WHERE device_id = $1`, [deviceId]);
+  const { rows } = await q(`SELECT device_id, credits, free_given FROM gs_devices WHERE device_id = $1`, [deviceId]);
   return rows[0];
 }
 
 export async function usedToday(deviceId) {
   const { rows } = await q(`SELECT count FROM gs_usage WHERE device_id = $1 AND day = $2`, [deviceId, today()]);
   return rows[0]?.count || 0;
+}
+
+/* ---------- free sample report ---------- */
+/** One-way scrambled form of an internet address (the address itself is never stored). */
+export const ipKey = (ip, salt = '') => createHash('sha256').update(String(ip) + '|' + salt).digest('hex').slice(0, 24);
+
+/** How many free samples were given today: in total, and from this internet connection. */
+export async function freeCountsToday(ipk) {
+  const { rows } = await q(
+    `SELECT COALESCE(SUM(count), 0) AS total, COALESCE(SUM(CASE WHEN ip = $2 THEN count ELSE 0 END), 0) AS mine
+     FROM gs_free WHERE day = $1`,
+    [today(), ipk]
+  );
+  return { total: Number(rows[0].total), mine: Number(rows[0].mine) };
+}
+
+/** Gives the free sample report to a phone that has never had one and has no reports (atomic). */
+export async function grantFree(deviceId, ipk, n = 1) {
+  const { rows } = await q(
+    `UPDATE gs_devices SET credits = credits + $2, free_given = true
+     WHERE device_id = $1 AND free_given = false AND credits = 0 RETURNING credits`,
+    [deviceId, n]
+  );
+  if (!rows.length) return false;
+  await q(
+    `INSERT INTO gs_free (day, ip, count) VALUES ($1, $2, 1)
+     ON CONFLICT (day, ip) DO UPDATE SET count = gs_free.count + 1`,
+    [today(), ipk]
+  );
+  return true;
+}
+
+/** Admin: free samples given per day (last 14 days). */
+export async function freeStats() {
+  const { rows } = await q(`SELECT day, SUM(count) AS n FROM gs_free GROUP BY day ORDER BY day DESC LIMIT 14`);
+  return rows.map((r) => ({ day: r.day, freeReports: Number(r.n) }));
 }
 
 /** Uses one report credit and counts it for today. Returns false if none left. */
